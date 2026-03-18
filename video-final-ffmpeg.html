@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>MP4: кроп чёрных полос и сжатие</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- ffmpeg.wasm с CDN -->
+  <script src="https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/ffmpeg.min.js"></script>
+</head>
+<body>
+  <h1>Кроп чёрных полос и сжатие MP4</h1>
+
+  <input type="file" id="fileInput" accept="video/mp4"><br><br>
+
+  <div id="progress">Шаг 0/3: файл не выбран</div>
+
+  <label>
+    Качество:
+    <select id="qualitySelect">
+      <option value="auto">авто</option>
+      <option value="high">высокое</option>
+      <option value="medium">среднее</option>
+      <option value="low">сильное сжатие</option>
+    </select>
+  </label>
+  <br>
+  <input type="number" id="bitrateInput"
+         placeholder="Свой битрейт, кбит/с (опционально)"><br><br>
+
+  <button id="analyzeBtn" disabled>1. Анализ краёв</button>
+  <button id="cropBtn" disabled>2. Обрезать и сжать</button>
+  <br><br>
+
+  <video id="videoPreview" controls width="320"></video>
+  <canvas id="canvas" style="display:none;"></canvas>
+
+  <a id="downloadLink" href="#" download="cropped.mp4"
+     style="display:none;">Скачать результат</a>
+
+  <pre id="log"></pre>
+
+  <script>
+    const fileInput    = document.getElementById('fileInput');
+    const video        = document.getElementById('videoPreview');
+    const canvas       = document.getElementById('canvas');
+    const ctx          = canvas.getContext('2d');
+    const logEl        = document.getElementById('log');
+    const progressEl   = document.getElementById('progress');
+    const analyzeBtn   = document.getElementById('analyzeBtn');
+    const cropBtn      = document.getElementById('cropBtn');
+    const downloadLink = document.getElementById('downloadLink');
+    const qualitySel   = document.getElementById('qualitySelect');
+    const bitrateInput = document.getElementById('bitrateInput');
+
+    let fileLoaded = false;
+    let inputFile = null;
+    let fileBuffer = null;
+    let autoCrop = { x:0, y:0, w:0, h:0 };
+    let isProcessing = false;
+
+    function log(m){ logEl.textContent += m + '\n'; }
+    function setProgress(t){ progressEl.textContent = t; }
+
+    // === ffmpeg.wasm ===
+    const { createFFmpeg, fetchFile } = FFmpeg;
+    const ffmpeg = createFFmpeg({
+      log: true,
+      progress: ({ ratio }) => {
+        if (isProcessing) {
+          const p = Math.round(ratio * 100);
+          setProgress('Шаг 3/3: обработка ffmpeg ' + p + '%');
+        }
+      }
+    });
+
+    // 1. Выбор файла
+	fileInput.addEventListener('change', e => {
+	  const file = e.target.files[0];
+	  alert('Файл выбран: ' + (file ? file.name : 'нет'));
+	  if (!file) return;
+
+	  inputFile = file;
+	  fileBuffer = null;
+	  autoCrop = { x:0, y:0, w:0, h:0 };
+
+	  logEl.textContent = '';
+	  fileLoaded = false;
+	  analyzeBtn.disabled = true;
+	  cropBtn.disabled = true;
+	  downloadLink.style.display = 'none';
+
+	  // ВАЖНО: сразу меняем шаг с 0/3 на 1/3
+	  setProgress('Шаг 1/3: загрузка файла...');
+
+	  const url = URL.createObjectURL(file);
+	  video.src = url;
+
+	  video.addEventListener('loadedmetadata', () => {
+		fileLoaded = true;
+		// И здесь тоже явно 1/3
+		setProgress('Шаг 1/3: файл загружен (' +
+		  video.videoWidth + '×' + video.videoHeight + ')');
+		log('Видео загружено: ' +
+		  video.videoWidth + 'x' + video.videoHeight);
+		analyzeBtn.disabled = false;
+	  }, { once: true });
+	});
+
+
+    // 2. Анализ чёрных полос
+    analyzeBtn.addEventListener('click', async () => {
+      if (!fileLoaded || !video.videoWidth) return;
+
+      analyzeBtn.disabled = true;
+      cropBtn.disabled = true;
+      setProgress('Шаг 2/3: анализ краёв...');
+      log('Начинаем анализ чёрных полос');
+
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      canvas.width  = vw;
+      canvas.height = vh;
+
+      try {
+        video.currentTime = 0;
+        await new Promise((resolve, reject) => {
+          const onFrame = () => {
+            ctx.drawImage(video, 0, 0, vw, vh);
+            video.removeEventListener('timeupdate', onFrame);
+            resolve();
+          };
+          video.addEventListener('timeupdate', onFrame);
+          setTimeout(() => reject(new Error('timeout кадра')), 3000);
+        });
+      } catch (e) {
+        log('Ошибка при получении кадра: ' + e.message);
+        setProgress('Ошибка анализа');
+        analyzeBtn.disabled = false;
+        return;
+      }
+
+      const frameData = ctx.getImageData(0, 0, vw, vh).data;
+
+      const isColBlack = (x) => {
+        const threshold = 10;
+        for (let y = 0; y < vh; y++) {
+          const idx = (y * vw + x) * 4;
+          const r = frameData[idx];
+          const g = frameData[idx + 1];
+          const b = frameData[idx + 2];
+          const a = frameData[idx + 3];
+          if (a > 0 && (r > threshold || g > threshold || b > threshold)) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      let left = 0;
+      let right = vw - 1;
+
+      while (left < vw && isColBlack(left)) left++;
+      while (right >= 0 && isColBlack(right)) right--;
+
+      if (right <= left) {
+        autoCrop = { x:0, y:0, w:vw, h:vh };
+        log('Чёрные поля по бокам не найдены. Будем использовать весь кадр.');
+        setProgress('Шаг 2/3: анализ завершён, кроп не нужен');
+      } else {
+        const cropWidth = right - left + 1;
+        autoCrop = { x:left, y:0, w:cropWidth, h:vh };
+        log('Обнаружены чёрные поля:');
+        log('   левая граница = ' + left);
+        log('   правая граница = ' + right);
+        log('   итоговая ширина кадра = ' + cropWidth);
+        setProgress('Шаг 2/3: анализ завершён, кроп ' +
+          cropWidth + '×' + vh + ' (смещение X=' + left + ')');
+      }
+
+      analyzeBtn.disabled = false;
+      cropBtn.disabled = false;
+    });
+
+    // выбор параметров кодирования
+    function getEncodingParams() {
+      const userKb = parseInt(bitrateInput.value, 10);
+      let vBitrate;
+      if (!isNaN(userKb) && userKb > 0) {
+        vBitrate = userKb + 'k';
+      } else {
+        const q = qualitySel.value;
+        if (q === 'high') vBitrate = '6000k';
+        else if (q === 'medium') vBitrate = '2500k';
+        else if (q === 'low') vBitrate = '1000k';
+        else vBitrate = '3000k';
+      }
+      let preset = 'medium';
+      if (qualitySel.value === 'low') preset = 'veryfast';
+      if (qualitySel.value === 'high') preset = 'slow';
+      return { vBitrate, preset };
+    }
+
+    // 3. ffmpeg: кроп + сжатие
+    cropBtn.addEventListener('click', async () => {
+      if (!inputFile) return;
+
+      cropBtn.disabled = true;
+      analyzeBtn.disabled = true;
+      downloadLink.style.display = 'none';
+      setProgress('Шаг 3/3: подготовка ffmpeg...');
+      isProcessing = true;
+
+      try {
+        if (!ffmpeg.isLoaded()) {
+          await ffmpeg.load();
+        }
+        log('ffmpeg загружен');
+
+        if (!fileBuffer) {
+          fileBuffer = await inputFile.arrayBuffer();
+        }
+
+        ffmpeg.FS('writeFile', 'input.mp4',
+          await fetchFile(new Blob([fileBuffer], { type: inputFile.type })));
+
+        const { x, y, w, h } = autoCrop;
+        const { vBitrate, preset } = getEncodingParams();
+        const cropFilter = `crop=${w}:${h}:${x}:${y}`;
+        log('Фильтр: ' + cropFilter + ', битрейт: ' + vBitrate + ', preset: ' + preset);
+
+        setProgress('Шаг 3/3: обработка ffmpeg 0%');
+
+        await ffmpeg.run(
+          '-i', 'input.mp4',
+          '-vf', cropFilter,
+          '-c:v', 'libx264',
+          '-b:v', vBitrate,
+          '-preset', preset,
+          '-c:a', 'aac',
+          '-b:a', '128k',
+          '-y', 'output.mp4'
+        );
+
+        const data = ffmpeg.FS('readFile', 'output.mp4');
+        const blob = new Blob([data.buffer], { type: 'video/mp4' });
+        const url = URL.createObjectURL(blob);
+        downloadLink.href = url;
+        downloadLink.style.display = 'inline-block';
+        setProgress('Готово: можно скачивать');
+        log('Обработка завершена');
+      } catch (e) {
+        log('Ошибка ffmpeg: ' + e.message);
+        setProgress('Ошибка обработки');
+      } finally {
+        isProcessing = false;
+        cropBtn.disabled = false;
+        analyzeBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
